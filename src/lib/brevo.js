@@ -71,7 +71,7 @@ export async function brevoFetch(path, options = {}) {
 
 export function firstName(fullName) {
   const n = (fullName || '').trim();
-  if (!n) return 'there';
+  if (!n || n.includes('@')) return 'there';
   return n.split(/\s+/)[0] || n;
 }
 

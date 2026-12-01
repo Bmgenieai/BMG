@@ -42,6 +42,7 @@ import {
 import * as campaigns from '../lib/campaigns.js';
 import { canAccessLead, canUpdateLead, leadVisibilityClause, roleHasPermission } from '../lib/permissions.js';
 import { excludeTestAndPakistanSql } from '../lib/leadFilters.js';
+import { inferRecipientFromEmail } from '../lib/emailGreeting.js';
 import { claimLeadIfUnassigned } from '../lib/leadAutomation.js';
 import {
   getEmailReply,
@@ -666,11 +667,18 @@ function cleanEmailAddress(raw) {
   return String(raw || '').trim().toLowerCase();
 }
 
-function nameFromEmail(email) {
-  const local = String(email || '').split('@')[0] || 'Prospect';
-  const cleaned = local.replace(/[._+-]+/g, ' ').trim();
-  if (!cleaned) return 'Prospect';
-  return cleaned.replace(/\b\w/g, (ch) => ch.toUpperCase());
+function buildDirectMergeLead({ targetEmail, explicitName, userRole }) {
+  const inferred = inferRecipientFromEmail(targetEmail);
+  return {
+    inferred,
+    mergeLead: {
+      name: explicitName || inferred.firstName,
+      email: targetEmail,
+      company: null,
+      country: null,
+      source: userRole === 'telesales' ? 'telesales' : 'manual',
+    },
+  };
 }
 
 /** Search accessible CRM leads with email for the Cold Email "To" picker (includes SDR-worked leads for BD). */
@@ -795,13 +803,12 @@ router.post(
       }
 
       const explicitName = toName ? String(toName).trim() : '';
-      const mergeLead = lead || {
-        name: explicitName || nameFromEmail(targetEmail),
-        email: targetEmail,
-        company: null,
-        country: null,
-        source: req.user.role === 'telesales' ? 'telesales' : 'manual',
-      };
+      const { inferred, mergeLead: directFallbackLead } = buildDirectMergeLead({
+        targetEmail,
+        explicitName,
+        userRole: req.user.role,
+      });
+      const mergeLead = lead || directFallbackLead;
 
       const content = resolveEmailContent({
         subject,
@@ -824,7 +831,8 @@ router.post(
         const newLeadId = uuid();
         const nowIso = new Date().toISOString();
         const leadSource = req.user.role === 'telesales' ? 'telesales' : 'manual';
-        const leadName = explicitName || nameFromEmail(targetEmail);
+        const leadName =
+          explicitName || (inferred.kind === 'unknown' ? targetEmail : inferred.firstName);
         db.prepare(
           `INSERT INTO leads (
              id, name, email, source, status, created_by, assigned_to, assigned_at, assigned_by, date_added
@@ -1051,6 +1059,8 @@ router.post(
   (req, res) => {
     const {
       leadId,
+      toEmail,
+      toName,
       templateId,
       subject,
       htmlContent,
@@ -1064,7 +1074,32 @@ router.post(
 
     let lead = null;
     let previewMode = 'lead';
-    if (sample || sampleLead || !leadId) {
+    const cleanTo = cleanEmailAddress(toEmail);
+
+    if (leadId) {
+      lead = db.prepare(`SELECT * FROM leads WHERE id = ?`).get(leadId);
+      if (!lead) return res.status(404).json({ error: 'Lead not found' });
+      if (!canUpdateLead(req.user, lead) && !roleHasPermission(req.user.role, 'email:manage_campaigns')) {
+        return res.status(403).json({ error: 'Permission denied' });
+      }
+    } else if (cleanTo) {
+      const existing =
+        db
+          .prepare(`SELECT * FROM leads WHERE lower(trim(email)) = ? ORDER BY updated_at DESC LIMIT 1`)
+          .get(cleanTo) || null;
+      if (existing) {
+        lead = existing;
+        previewMode = 'lead';
+      } else {
+        const explicitName = toName ? String(toName).trim() : '';
+        lead = buildDirectMergeLead({
+          targetEmail: cleanTo,
+          explicitName,
+          userRole: req.user.role,
+        }).mergeLead;
+        previewMode = 'direct';
+      }
+    } else if (sample || sampleLead || !leadId) {
       lead = {
         name: String(sampleName || 'Alex Rivera').trim() || 'Alex Rivera',
         company: String(sampleCompany || 'Horizon Realty').trim() || 'Horizon Realty',
@@ -1073,12 +1108,6 @@ router.post(
         source: 'telesales',
       };
       previewMode = 'sample';
-    } else {
-      lead = db.prepare(`SELECT * FROM leads WHERE id = ?`).get(leadId);
-      if (!lead) return res.status(404).json({ error: 'Lead not found' });
-      if (!canUpdateLead(req.user, lead) && !roleHasPermission(req.user.role, 'email:manage_campaigns')) {
-        return res.status(403).json({ error: 'Permission denied' });
-      }
     }
 
     try {
