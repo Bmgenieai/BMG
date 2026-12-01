@@ -40,7 +40,8 @@ import {
   updateEmailTemplate,
 } from '../lib/emailTemplates.js';
 import * as campaigns from '../lib/campaigns.js';
-import { canAccessLead, canUpdateLead, roleHasPermission } from '../lib/permissions.js';
+import { canAccessLead, canUpdateLead, leadVisibilityClause, roleHasPermission } from '../lib/permissions.js';
+import { excludeTestAndPakistanSql } from '../lib/leadFilters.js';
 import { claimLeadIfUnassigned } from '../lib/leadAutomation.js';
 import {
   getEmailReply,
@@ -652,6 +653,246 @@ router.post(
 
       // Outreach stays on qualified — funnel stage only advances on reply/demo/trial/paid
       res.json({ ok: true, brevo: result, subject: content.subject });
+    } catch (err) {
+      const status = err.status || (err.code === 'BREVO_DISABLED' ? 503 : 500);
+      res.status(status).json({ error: err.message || 'Send failed' });
+    }
+  },
+);
+
+const DIRECT_EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+
+function cleanEmailAddress(raw) {
+  return String(raw || '').trim().toLowerCase();
+}
+
+function nameFromEmail(email) {
+  const local = String(email || '').split('@')[0] || 'Prospect';
+  const cleaned = local.replace(/[._+-]+/g, ' ').trim();
+  if (!cleaned) return 'Prospect';
+  return cleaned.replace(/\b\w/g, (ch) => ch.toUpperCase());
+}
+
+/** Search accessible CRM leads with email for the Cold Email "To" picker (includes SDR-worked leads for BD). */
+router.get(
+  '/recipients',
+  authRequired,
+  requireAnyPermission('email:bulk_send', 'leads:update_any', 'leads:update_own'),
+  (req, res) => {
+    const q = String(req.query.q || '').trim();
+    const limit = Math.min(Math.max(Number(req.query.limit) || 20, 1), 50);
+
+    const clauses = [
+      `l.email IS NOT NULL AND trim(l.email) != ''`,
+      `(l.archived_at IS NULL OR l.archived_at = '')`,
+      excludeTestAndPakistanSql('l'),
+    ];
+    const params = [];
+
+    if (!roleHasPermission(req.user.role, 'leads:view_all')) {
+      const visibility = leadVisibilityClause(req.user, { columnPrefix: 'l' });
+      if (req.user.role === 'telesales') {
+        clauses.push(
+          `(${visibility.sql}
+            OR l.source = 'cold_call'
+            OR EXISTS (SELECT 1 FROM users cu WHERE cu.id = l.created_by AND cu.role = 'caller')
+            OR EXISTS (
+              SELECT 1 FROM lead_activities la
+              JOIN users au ON au.id = la.user_id
+              WHERE la.lead_id = l.id AND au.role = 'caller'
+            ))`,
+        );
+        params.push(...visibility.params);
+      } else {
+        clauses.push(visibility.sql);
+        params.push(...visibility.params);
+      }
+    }
+
+    if (q) {
+      const like = `%${q.toLowerCase()}%`;
+      clauses.push(
+        `(lower(COALESCE(l.name, '')) LIKE ? OR lower(COALESCE(l.email, '')) LIKE ? OR lower(COALESCE(l.company, '')) LIKE ?)`,
+      );
+      params.push(like, like, like);
+    }
+
+    const rows = db
+      .prepare(
+        `SELECT l.id, l.name, l.email, l.company, l.source, l.status, l.last_emailed_at
+         FROM leads l
+         WHERE ${clauses.join(' AND ')}
+         ORDER BY
+           CASE WHEN lower(COALESCE(l.email, '')) = ? THEN 0 ELSE 1 END,
+           l.updated_at DESC
+         LIMIT ?`,
+      )
+      .all(...params, q.toLowerCase(), limit);
+
+    res.json({ recipients: rows });
+  },
+);
+
+/** Send an individual cold email directly from Compose (manual email address or existing CRM lead). */
+router.post(
+  '/send-direct',
+  authRequired,
+  requireAnyPermission('email:bulk_send', 'leads:update_any', 'leads:update_own'),
+  async (req, res) => {
+    try {
+      const {
+        toEmail,
+        toName,
+        leadId,
+        subject,
+        htmlContent,
+        textContent,
+        templateId,
+        syncToBrevo,
+        emailAccountId,
+      } = req.body || {};
+
+      let lead = null;
+      let targetEmail = '';
+
+      if (leadId) {
+        lead = db.prepare(`SELECT * FROM leads WHERE id = ?`).get(leadId);
+        if (!lead) return res.status(404).json({ error: 'Lead not found' });
+        if (!canUpdateLead(req.user, lead)) {
+          return res.status(403).json({ error: 'Permission denied' });
+        }
+        targetEmail = cleanEmailAddress(toEmail) || cleanEmailAddress(lead.email);
+        if (!targetEmail || !DIRECT_EMAIL_RE.test(targetEmail)) {
+          return res.status(400).json({ error: 'Valid recipient email address is required' });
+        }
+      } else {
+        targetEmail = cleanEmailAddress(toEmail);
+        if (!targetEmail || !DIRECT_EMAIL_RE.test(targetEmail)) {
+          return res.status(400).json({ error: 'Enter a valid recipient email address' });
+        }
+        lead =
+          db
+            .prepare(`SELECT * FROM leads WHERE lower(trim(email)) = ? ORDER BY updated_at DESC LIMIT 1`)
+            .get(targetEmail) || null;
+      }
+
+      const supp = getEmailSuppression(targetEmail);
+      if (supp) {
+        return res.status(400).json({
+          error: `Blocked: ${reasonStopMessage(supp.reason)} (${targetEmail})`,
+          suppressed: true,
+          reason: supp.reason,
+        });
+      }
+
+      const { accountId } = resolveSendAccount(emailAccountId || null);
+      const quota = getAccountSendQuota(accountId);
+      if (quota.capReached) {
+        return res.status(429).json({
+          error: `Daily send limit reached for this inbox (${quota.sentToday}/${quota.dailyLimit}). Try another inbox or wait until tomorrow.`,
+          capReached: true,
+        });
+      }
+
+      const explicitName = toName ? String(toName).trim() : '';
+      const mergeLead = lead || {
+        name: explicitName || nameFromEmail(targetEmail),
+        email: targetEmail,
+        company: null,
+        country: null,
+        source: req.user.role === 'telesales' ? 'telesales' : 'manual',
+      };
+
+      const content = resolveEmailContent({
+        subject,
+        htmlContent,
+        textContent,
+        templateId,
+        lead: mergeLead,
+        user: req.user,
+        emailAccountId: accountId,
+      });
+
+      if (!content.subject || (!content.htmlContent && !content.textContent)) {
+        return res.status(400).json({
+          error: 'subject and htmlContent or textContent required (or use templateId)',
+        });
+      }
+
+      let leadCreated = false;
+      if (!lead) {
+        const newLeadId = uuid();
+        const nowIso = new Date().toISOString();
+        const leadSource = req.user.role === 'telesales' ? 'telesales' : 'manual';
+        const leadName = explicitName || nameFromEmail(targetEmail);
+        db.prepare(
+          `INSERT INTO leads (
+             id, name, email, source, status, created_by, assigned_to, assigned_at, assigned_by, date_added
+           ) VALUES (?, ?, ?, ?, 'uncontacted', ?, ?, ?, ?, ?)`,
+        ).run(
+          newLeadId,
+          leadName,
+          targetEmail,
+          leadSource,
+          req.user.id,
+          req.user.id,
+          nowIso,
+          req.user.id,
+          nowIso,
+        );
+        lead = db.prepare(`SELECT * FROM leads WHERE id = ?`).get(newLeadId);
+        leadCreated = true;
+      }
+
+      if (syncToBrevo !== false) {
+        await upsertContact({
+          email: targetEmail,
+          name: explicitName || lead.name,
+          phone: lead.phone,
+          company: lead.company,
+          country: lead.country,
+          leadId: lead.id,
+          source: lead.source,
+        }).catch(() => {});
+      }
+
+      const result = await sendTransactionalEmail({
+        toEmail: targetEmail,
+        toName: explicitName || lead.name || undefined,
+        subject: content.subject,
+        htmlContent: content.htmlContent,
+        textContent: content.textContent,
+        leadId: lead.id,
+        sender: content.sender,
+      });
+
+      recordEmailSend({
+        leadId: lead.id,
+        userId: req.user.id,
+        subject: content.subject,
+        toEmail: targetEmail,
+        templateId: templateId || null,
+        brevoMessageId: result?.messageId || result?.message_id || null,
+        source: 'transactional',
+        summaryPrefix: 'Brevo cold email',
+        htmlContent: content.htmlContent || null,
+        textContent: content.textContent || null,
+        emailAccountId: accountId,
+      });
+
+      if (canUpdateLead(req.user, lead)) {
+        claimLeadIfUnassigned(lead.id, req.user.id);
+      }
+
+      res.json({
+        ok: true,
+        brevo: result,
+        subject: content.subject,
+        toEmail: targetEmail,
+        leadId: lead.id,
+        leadName: lead.name,
+        leadCreated,
+      });
     } catch (err) {
       const status = err.status || (err.code === 'BREVO_DISABLED' ? 503 : 500);
       res.status(status).json({ error: err.message || 'Send failed' });
