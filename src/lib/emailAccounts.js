@@ -17,7 +17,7 @@ const PUBLIC_COLS = `
   created_at, updated_at
 `;
 
-export const DEFAULT_DAILY_LIMIT = 50;
+export const DEFAULT_DAILY_LIMIT = 100;
 export const DEFAULT_MIN_DELAY_SECONDS = 60;
 
 /** Count outbound cold/campaign emails sent today (UTC date) by an inbox. */

@@ -980,7 +980,7 @@ export function migrate() {
   `);
 
   const extraEmailAlters = [
-    `ALTER TABLE email_accounts ADD COLUMN daily_limit INTEGER NOT NULL DEFAULT 50`,
+    `ALTER TABLE email_accounts ADD COLUMN daily_limit INTEGER NOT NULL DEFAULT 100`,
     `ALTER TABLE email_accounts ADD COLUMN min_delay_seconds INTEGER NOT NULL DEFAULT 60`,
     `ALTER TABLE email_campaigns ADD COLUMN send_window_start INTEGER NOT NULL DEFAULT 9`,
     `ALTER TABLE email_campaigns ADD COLUMN send_window_end INTEGER NOT NULL DEFAULT 17`,
@@ -997,6 +997,20 @@ export function migrate() {
       db.exec(sql);
     } catch {
       /* column already exists */
+    }
+  }
+
+  // One-time bump of existing configured mailboxes from 50 -> 100 emails/day post warm-up
+  if (!metaGet.get('email_accounts_daily_limit_100_v1')?.value) {
+    try {
+      db.prepare(
+        `UPDATE email_accounts
+         SET daily_limit = 100, updated_at = datetime('now')
+         WHERE daily_limit IS NULL OR daily_limit < 100`,
+      ).run();
+      metaSet.run('email_accounts_daily_limit_100_v1', '1');
+    } catch (err) {
+      console.warn('[migrate] email_accounts daily_limit 100:', err.message);
     }
   }
 
